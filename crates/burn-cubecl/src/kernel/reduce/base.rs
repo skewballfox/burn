@@ -1,5 +1,6 @@
 #[cfg(feature = "autotune")]
-use super::autotune_reduce_dims_plan;
+use super::{ReduceTuneInputs, autotune_reduce_dims_plan, launch_tuned};
+use crate::CubeDevice;
 use crate::ops::permute;
 use crate::{
     ops::numeric::{empty_device_contiguous_dtype, fill_device_dtype, zeros_client},
@@ -9,10 +10,12 @@ use burn_backend::cubecl::{dtype_to_elem_type, dtype_to_storage_type, elem_type_
 use burn_backend::{DType, TensorMetadata};
 use burn_std::{BoolDType, Metadata};
 use burn_std::{Shape, Strides};
+use cubecl::client::Client;
 use cubecl::prelude::InputScalar;
+use cubecl::std::tensor::TensorHandle;
 use cubek::reduce::{
-    ReduceError, ReduceOperation,
-    kernels::{ReduceElements, ReduceKernel, ReduceKernelHeuristic, ReduceOpStrategy},
+    Reduce, ReduceElements, ReduceError, ReduceKernel, ReduceOperation, ReduceOutputMode,
+    ReduceStrategy, ReduceTensors, ReduceWorkspace,
 };
 
 /// The value a reduction over zero elements must produce, or `None` if there is none.
@@ -162,7 +165,7 @@ pub(super) fn reduce_dims_folded(
     config: ReduceOperation,
 ) -> Result<CubeTensor, ReduceError> {
     let rank = input.meta.num_dims();
-    let mut shape = input.meta.shape().clone();
+    let shape = input.meta.shape();
     let reduced: Vec<usize> = (0..rank).filter(|dim| dims.contains(dim)).collect();
 
     let empty: Vec<usize> = reduced
@@ -193,27 +196,12 @@ pub(super) fn reduce_dims_folded(
 
     for dim in empty {
         tensor = reduce_dim(tensor, output_dtype, dim, strategy.clone(), config)?;
-        shape[dim] = 1;
     }
 
     while !left.is_empty() {
         let run =
             largest_run_memory_holds_together(tensor.meta.shape(), tensor.meta.strides(), &left);
-        let rest = (0..rank).filter(|dim| !run.contains(dim));
-        let presented_dims: Vec<usize> = run.iter().copied().chain(rest).collect();
-
-        let mut presented = permute(tensor, &presented_dims);
-        fold_leading_dims(&mut presented, run.len());
-
-        tensor = reduce_dim(presented, output_dtype, 0, strategy.clone(), config)?;
-
-        // The reduction writes contiguously, the folded run first at length one
-        // and every other dimension after it in logical order — which is the
-        // logical shape again with the run's dimensions at length one.
-        for dim in &run {
-            shape[*dim] = 1;
-        }
-        *tensor.meta = Metadata::new(shape.clone(), burn_std::tensor::contiguous_strides(&shape));
+        tensor = reduce_folded_run(tensor, &run, output_dtype, strategy.clone(), config)?;
 
         left.retain(|dim| !run.contains(dim));
     }
@@ -221,7 +209,53 @@ pub(super) fn reduce_dims_folded(
     Ok(tensor)
 }
 
-#[cfg(feature = "autotune")]
+fn reduce_folded_run(
+    input: CubeTensor,
+    run: &[usize],
+    output_dtype: Option<DType>,
+    strategy: KernelReduceStrategy,
+    config: ReduceOperation,
+) -> Result<CubeTensor, ReduceError> {
+    let mut shape = input.meta.shape().clone();
+    let rest = (0..shape.num_dims()).filter(|dim| !run.contains(dim));
+    let order: Vec<_> = run.iter().copied().chain(rest).collect();
+    let mut presented = permute(input, &order);
+    fold_leading_dims(&mut presented, run.len());
+    let mut output = reduce_dim(presented, output_dtype, 0, strategy, config)?;
+
+    // The surviving axes were presented in logical order and the reduction writes contiguously.
+    for &dim in run {
+        shape[dim] = 1;
+    }
+    *output.meta = Metadata::new(shape.clone(), burn_std::tensor::contiguous_strides(&shape));
+    Ok(output)
+}
+
+/// Sums a nonempty tensor over nonempty `dims` without narrowing any intermediate sums.
+pub(crate) fn sum_dims_single_pass(
+    input: CubeTensor,
+    dims: &[usize],
+) -> Result<CubeTensor, ReduceError> {
+    let input = crate::kernel::untile(input);
+    let shape = input.meta.shape();
+    let run = largest_run_memory_holds_together(shape, input.meta.strides(), dims);
+    let active_dims = dims.iter().filter(|&&dim| shape[dim] > 1).count();
+
+    if run.len() < active_dims {
+        return reduce_dims_copy(input, dims, ReduceOperation::Sum);
+    }
+    if run.is_empty() {
+        return reduce_dim(
+            input,
+            None,
+            dims[0],
+            Default::default(),
+            ReduceOperation::Sum,
+        );
+    }
+    reduce_folded_run(input, &run, None, Default::default(), ReduceOperation::Sum)
+}
+
 /// Presents the input as `[kept_elements, reduced_elements]`, copying when required.
 /// Restores the input rank with reduced axes at size one after a single reduction.
 pub(super) fn reduce_dims_copy(
@@ -239,7 +273,7 @@ pub(super) fn reduce_dims_copy(
 
     let presented = permute(input, &order);
     let folded = crate::ops::reshape(presented, Shape::new([kept_len, reduced_len]));
-    let mut output = reduce_dim(folded, None, 1, KernelReduceStrategy::Autotune, config)?;
+    let mut output = reduce_dim(folded, None, 1, Default::default(), config)?;
 
     let mut output_shape = original_shape;
     for dim in reduced {
@@ -361,6 +395,15 @@ fn argsort(shape: &[usize]) -> Vec<usize> {
     indices
 }
 
+/// CubeK carries the axis length and positions of an indexed reduction in `u32`.
+fn check_indexed_axis_len(axis_len: usize) {
+    assert!(
+        u32::try_from(axis_len).is_ok(),
+        "CubeK indexed reductions support axis lengths up to {}, got {axis_len}",
+        u32::MAX
+    );
+}
+
 /// Reduce the given `axis` of the `input` tensor using the instruction `Rd` and the given [strategy](KernelReduceStrategy).
 ///
 /// Return an error if `strategy` is `Specific(strategy)` and the specified strategy is not supported by the `client`.
@@ -368,6 +411,11 @@ fn argsort(shape: &[usize]) -> Vec<usize> {
 ///
 /// If there is no error, the output is a tensor with decreasing strides
 /// where the shape of reduced dim is set to 1 but all shape are similar to the input.
+///
+/// # Panics
+///
+/// Panics when the reduction produces indices and the nonempty result requires an axis
+/// longer than `u32::MAX`.
 pub fn reduce_dim(
     input: CubeTensor,
     output_dtype: Option<DType>,
@@ -415,17 +463,25 @@ pub fn reduce_dim(
     }
 
     let device = input.device.clone();
-    cubek::reduce::kernels::Reduce::new(strategy.into())
-        .execute(
-            &client,
-            &device,
-            input.binding(),
-            output.clone().binding(),
-            dim,
-            config,
-            elements,
-        )
-        .map(|_| output)
+    if config.carrier().carries_indices() {
+        check_indexed_axis_len(axis_length);
+    }
+    let scratch = ReduceScratch {
+        shape: input.meta.shape().to_vec(),
+        axis: dim,
+        operation: config,
+        elements,
+        output_mode: ReduceOutputMode::Single,
+    };
+    let tensors = ReduceTensors::new(
+        &client,
+        input.binding(),
+        output.clone().binding(),
+        dim,
+        config,
+        elements,
+    )?;
+    launch_reduce(strategy, &device, tensors, scratch).map(|_| output)
 }
 
 /// Reduce the given `axis` of `input`, returning the values **and** their indices from a
@@ -440,6 +496,10 @@ pub fn reduce_dim(
 /// config is an alias of its value counterpart here, since both halves are written either
 /// way. Any other operation returns [`ReduceError::IndicesUnsupported`]. Both outputs are
 /// contiguous with the reduced `dim` set to `k` for top-k and `1` otherwise.
+///
+/// # Panics
+///
+/// Panics when the result is nonempty and the reduced axis is longer than `u32::MAX`.
 pub fn reduce_dim_with_indices(
     input: CubeTensor,
     indices_dtype: DType,
@@ -497,19 +557,59 @@ pub fn reduce_dim_with_indices(
     let client = input.client.clone();
 
     let device = input.device.clone();
-    cubek::reduce::kernels::Reduce::new(strategy.into())
-        .execute_with_indices(
-            &client,
-            &device,
-            input.binding(),
-            values.clone().binding(),
-            indices.clone().binding(),
-            dim,
-            config,
-            elements,
-            dtype_to_elem_type(indices_dtype),
-        )
-        .map(|_| (values, indices))
+    check_indexed_axis_len(input.meta.shape[dim]);
+    let scratch = ReduceScratch {
+        shape: input.meta.shape().to_vec(),
+        axis: dim,
+        operation: config,
+        elements,
+        output_mode: ReduceOutputMode::WithIndices,
+    };
+    let tensors = ReduceTensors::with_indices(
+        &client,
+        input.binding(),
+        values.clone().binding(),
+        indices.clone().binding(),
+        dim,
+        config,
+        elements,
+        dtype_to_elem_type(indices_dtype),
+    )?;
+    launch_reduce(strategy, &device, tensors, scratch).map(|_| (values, indices))
+}
+
+/// The reduction a [`ReduceWorkspace`] is sized for. Only a kernel that splits a row across cubes
+/// takes one, and allocating it costs a launch, so it waits until such a kernel runs.
+#[derive(Debug, Clone)]
+pub(crate) struct ReduceScratch {
+    pub shape: Vec<usize>,
+    pub axis: usize,
+    pub operation: ReduceOperation,
+    pub elements: ReduceElements,
+    pub output_mode: ReduceOutputMode,
+}
+
+impl ReduceScratch {
+    /// A workspace that serves any kernel, its arrival counters zeroed by a launch of their own.
+    pub fn allocate(&self, client: &Client) -> ReduceWorkspace {
+        let bytes = ReduceWorkspace::bytes_for(
+            client,
+            &self.shape,
+            self.axis,
+            self.operation,
+            self.elements,
+            self.output_mode,
+        );
+        // A runtime may refuse an empty allocation: every buffer holds at least one counter.
+        let at_least_one = |bytes: u64| (bytes as usize).max(size_of::<u32>());
+        let counters = at_least_one(bytes.arrivals_bytes) / size_of::<u32>();
+        ReduceWorkspace {
+            partials: client.empty(at_least_one(bytes.partials_bytes)),
+            partial_indices: client.empty(at_least_one(bytes.partial_indices_bytes)),
+            arrivals: TensorHandle::zeros(client, [counters], dtype_to_elem_type(DType::U32))
+                .handle,
+        }
+    }
 }
 
 /// Creates an empty output tensor with the proper shape and decreasing strides to reduce the given `axis` of `input`
@@ -556,15 +656,36 @@ pub enum KernelReduceStrategy {
     Autotune,
 }
 
-impl From<KernelReduceStrategy> for ReduceOpStrategy {
-    fn from(strategy: KernelReduceStrategy) -> Self {
-        match strategy {
-            KernelReduceStrategy::Unspecified => {
-                ReduceOpStrategy::Heuristic(ReduceKernelHeuristic::Tile)
-            }
-            KernelReduceStrategy::Specific(kernel) => ReduceOpStrategy::Specific(kernel),
-            #[cfg(feature = "autotune")]
-            KernelReduceStrategy::Autotune => ReduceOpStrategy::Autotune,
+/// `tensors` reduced by the kernel `strategy` picks: cubek's rule or pin, or the routine the
+/// autotune measures fastest on `device`.
+///
+/// # Errors
+///
+/// [`ReduceError::Declined`] where cubek's pick cannot run the problem on this device; the autotune
+/// never refuses, its floor serving every problem.
+fn launch_reduce(
+    strategy: KernelReduceStrategy,
+    #[cfg_attr(not(feature = "autotune"), allow(unused_variables))] device: &CubeDevice,
+    tensors: ReduceTensors,
+    scratch: ReduceScratch,
+) -> Result<(), ReduceError> {
+    let with_scratch =
+        |tensors: ReduceTensors| tensors.with_workspace(scratch.allocate(tensors.client()));
+    match strategy {
+        // The heuristic leaves out the kernel that takes scratch where it is given none.
+        KernelReduceStrategy::Unspecified => {
+            Reduce::new(ReduceStrategy::Heuristic).launch(with_scratch(tensors))
+        }
+        KernelReduceStrategy::Specific(kernel @ ReduceKernel::HypercubeLastArrival) => {
+            Reduce::new(ReduceStrategy::Specific(kernel)).launch(with_scratch(tensors))
+        }
+        KernelReduceStrategy::Specific(kernel) => {
+            Reduce::new(ReduceStrategy::Specific(kernel)).launch(tensors)
+        }
+        #[cfg(feature = "autotune")]
+        KernelReduceStrategy::Autotune => {
+            launch_tuned(ReduceTuneInputs { tensors, scratch }, device);
+            Ok(())
         }
     }
 }
@@ -576,5 +697,19 @@ impl Default for KernelReduceStrategy {
 
         #[cfg(not(feature = "autotune"))]
         return Self::Unspecified;
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use super::check_indexed_axis_len;
+
+    #[test]
+    #[should_panic(
+        expected = "CubeK indexed reductions support axis lengths up to 4294967295, got 4294967296"
+    )]
+    fn indexed_axis_length_must_fit_u32() {
+        check_indexed_axis_len(u32::MAX as usize);
+        check_indexed_axis_len(u32::MAX as usize + 1);
     }
 }

@@ -27,6 +27,8 @@ rocm = ["burn-tensor/rocm", "quantization", "cube"]
 flex = ["burn-tensor/flex", "quantization"]
 flex-simd = ["flex", "burn-flex/simd"]
 flex-rayon = ["flex", "burn-flex/rayon"]
+# The Flex suite with every tensor buffer from a registered allocator.
+flex-buffer-allocator = ["flex", "burn-flex/buffer-allocator"]
 vulkan = ["wgpu", "burn-tensor/vulkan"]
 webgpu = ["wgpu", "burn-tensor/webgpu"]
 wgpu-msl = ["wgpu", "burn-tensor/wgpu-msl"]
@@ -37,6 +39,8 @@ cpu = ["burn-tensor/cpu", "cube"]
 # At runtime, set `BURN_DEVICE=remote` (and optionally `BURN_REMOTE_ADDRESS=ws://host:port`).
 remote = ["burn-tensor/remote-websocket"]
 
+# Share work across binaries without adding the isolated compute_environment test suite.
+shared-environment = ["burn-tensor/persistence"]
 persistence = ["burn-tensor/persistence"]
 autotune = ["burn-tensor/autotune"]
 autotune-checks = ["burn-tensor/autotune-checks"]
@@ -44,11 +48,13 @@ memory-checks = ["burn-fusion?/memory-checks"]
 fusion = [
     "burn-tensor/fusion",
     "burn-fusion/test-util",
+    "dep:burn-ir",
     "burn-cubecl-fusion?/test-util",
 ]
 
 # CubeCL backends
 cube = [
+    "burn-cubecl",
     "cubek",
     "autotune",
     "burn-tensor/flex",
@@ -79,6 +85,7 @@ burn-cubecl = { workspace = true, optional = true }
 
 # Enabled alongside the `fusion` feature so spy-based tests can import the spy API.
 burn-fusion = { workspace = true, optional = true }
+burn-ir = { workspace = true, optional = true }
 
 # allows us to explicitly enable simd without rayon
 burn-flex = { workspace = true, optional = true }

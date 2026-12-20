@@ -1,14 +1,13 @@
 //! Unary tensor operations (exp, log, sqrt, sin, cos, etc.).
 
-use alloc::vec::Vec;
 use burn_backend::DType;
-use burn_std::{BoolDType, Bytes, bf16, f16};
+use burn_std::{BoolDType, bf16, f16};
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use num_traits::Float;
 
 use crate::layout::StridedBlocks;
-use crate::{FlexTensor, Layout};
+use crate::{FlexBuf, FlexTensor, Layout};
 
 /// Apply a float predicate element-wise, producing a boolean tensor.
 ///
@@ -29,7 +28,7 @@ where
     let shape = tensor.layout().shape().clone();
     let n = shape.num_elements();
 
-    let result: Vec<u8> = match tensor.dtype() {
+    let result: FlexBuf<u8> = match tensor.dtype() {
         DType::F32 => {
             let s: &[f32] = tensor.storage();
             s[..n].iter().map(|&x| f32_pred(x) as u8).collect()
@@ -98,22 +97,9 @@ where
     // Iterate in storage order (contiguous) and preserve original layout.
     // Only valid when all strides are positive.
     if !has_negative_strides && layout.start_offset() == 0 && src.len() == n {
-        let result: Vec<E> = src.iter().map(|&x| op(x)).collect();
-        let bytes = Bytes::from_elems(result);
+        let result: FlexBuf<E> = src.iter().map(|&x| op(x)).collect::<FlexBuf<_>>();
+        let bytes = FlexBuf::into_bytes(result);
         return FlexTensor::new(bytes, layout, E::dtype());
-    }
-
-    // Fallback for negative strides: use StridedIter for correct element order
-    if has_negative_strides {
-        let result: Vec<E> = crate::strided_index::StridedIter::new(&layout)
-            .map(|idx| op(src[idx]))
-            .collect();
-        let bytes = Bytes::from_elems(result);
-        return FlexTensor::new(
-            bytes,
-            Layout::contiguous(layout.shape().clone()),
-            E::dtype(),
-        );
     }
 
     // General path for views/slices with offset or extra storage
@@ -123,33 +109,12 @@ where
         StridedBlocks::Single { start, len } => {
             src[*start..*start + *len].iter().map(|&x| op(x)).collect()
         }
-        // Strided: iterate over contiguous blocks
-        StridedBlocks::Multiple {
-            block_len,
-            num_blocks,
-            ..
-        } => {
-            let block_len = *block_len;
-            let num_blocks = *num_blocks;
-            let mut result = Vec::with_capacity(n);
-
-            if block_len == 1 {
-                for block_start in blocks.block_starts() {
-                    result.push(op(src[block_start]));
-                }
-            } else {
-                for block_start in blocks.block_starts() {
-                    for i in 0..block_len {
-                        result.push(op(src[block_start + i]));
-                    }
-                }
-            }
-            debug_assert_eq!(result.len(), num_blocks * block_len);
-            result
+        StridedBlocks::Multiple { .. } => {
+            crate::strided_index::StridedIter::map_view(&layout, src, op)
         }
     };
 
-    let bytes = Bytes::from_elems(result);
+    let bytes = FlexBuf::into_bytes(result);
     FlexTensor::new(
         bytes,
         Layout::contiguous(layout.shape().clone()),
@@ -159,9 +124,10 @@ where
 
 /// Runs a SIMD `op` over a contiguous tensor of dtype `E`: in place when the
 /// storage is unique and starts at offset 0, otherwise in one pass into a new
-/// buffer. Other dtypes and strided tensors are handed back as `Err`.
+/// buffer. Other dtypes and strided tensors are handed back as `Err`, boxed: a tensor is too large
+/// to travel unboxed in the error of every call.
 #[cfg(feature = "simd")]
-pub(crate) fn simd_map<E, O>(mut tensor: FlexTensor, op: O) -> Result<FlexTensor, FlexTensor>
+pub(crate) fn simd_map<E, O>(mut tensor: FlexTensor, op: O) -> Result<FlexTensor, Box<FlexTensor>>
 where
     E: burn_backend::Element + bytemuck::Pod + macerator::Scalar,
     O: crate::simd::LaneOp<E>,
@@ -174,11 +140,11 @@ where
         return Ok(tensor);
     }
     let Some(src) = tensor.as_slice::<E>() else {
-        return Err(tensor);
+        return Err(Box::new(tensor));
     };
     let out = crate::simd::map_to_vec(src, op);
     Ok(FlexTensor::new(
-        Bytes::from_elems(out),
+        FlexBuf::into_bytes(out),
         Layout::contiguous(tensor.layout().shape().clone()),
         E::dtype(),
     ))
@@ -187,11 +153,11 @@ where
 /// [`simd_map`] for f32 and f64 tensors; other dtypes and strided tensors
 /// are handed back as `Err`.
 #[cfg(feature = "simd")]
-pub(crate) fn simd_map_float<O>(tensor: FlexTensor, op: O) -> Result<FlexTensor, FlexTensor>
+pub(crate) fn simd_map_float<O>(tensor: FlexTensor, op: O) -> Result<FlexTensor, Box<FlexTensor>>
 where
     O: crate::simd::LaneOp<f32> + crate::simd::LaneOp<f64>,
 {
-    simd_map::<f32, _>(tensor, op).or_else(|tensor| simd_map::<f64, _>(tensor, op))
+    simd_map::<f32, _>(tensor, op).or_else(|tensor| simd_map::<f64, _>(*tensor, op))
 }
 
 // ============================================================================
@@ -203,7 +169,7 @@ pub fn exp(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Exp) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.exp(), |x| x.exp())
 }
@@ -213,7 +179,7 @@ pub fn log(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Ln) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.ln(), |x| x.ln())
 }
@@ -223,9 +189,14 @@ pub fn log1p(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Ln1p) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.ln_1p(), |x| x.ln_1p())
+}
+
+/// Exponential minus 1: e^x - 1
+pub fn expm1(tensor: FlexTensor) -> FlexTensor {
+    unary_op(tensor, |x| x.exp_m1(), |x| x.exp_m1())
 }
 
 /// Square root
@@ -286,7 +257,7 @@ pub fn cos(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Cos) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.cos(), |x| x.cos())
 }
@@ -296,7 +267,7 @@ pub fn sin(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Sin) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.sin(), |x| x.sin())
 }
@@ -306,7 +277,7 @@ pub fn tan(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Tan) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.tan(), |x| x.tan())
 }
@@ -316,7 +287,7 @@ pub fn cosh(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Cosh) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.cosh(), |x| x.cosh())
 }
@@ -326,7 +297,7 @@ pub fn sinh(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Sinh) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.sinh(), |x| x.sinh())
 }
@@ -336,7 +307,7 @@ pub fn tanh(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Tanh) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.tanh(), |x| x.tanh())
 }
@@ -346,7 +317,7 @@ pub fn acos(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Acos) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.acos(), |x| x.acos())
 }
@@ -361,7 +332,7 @@ pub fn asin(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Asin) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.asin(), |x| x.asin())
 }
@@ -376,7 +347,7 @@ pub fn atan(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Atan) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.atan(), |x| x.atan())
 }
@@ -386,7 +357,7 @@ pub fn atanh(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Atanh) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.atanh(), |x| x.atanh())
 }
@@ -396,7 +367,7 @@ pub fn round(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map_float(tensor, crate::simd::RoundTiesEven) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, libm::roundevenf, libm::roundeven)
 }
@@ -406,7 +377,7 @@ pub fn floor(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map_float(tensor, crate::simd::Floor) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.floor(), |x| x.floor())
 }
@@ -416,7 +387,7 @@ pub fn ceil(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map_float(tensor, crate::simd::Ceil) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.ceil(), |x| x.ceil())
 }
@@ -426,7 +397,7 @@ pub fn trunc(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map_float(tensor, crate::simd::Trunc) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, |x| x.trunc(), |x| x.trunc())
 }
@@ -436,7 +407,7 @@ pub fn erf(tensor: FlexTensor) -> FlexTensor {
     #[cfg(feature = "simd")]
     let tensor = match simd_map::<f32, _>(tensor, crate::simd::Erf) {
         Ok(out) => return out,
-        Err(tensor) => tensor,
+        Err(tensor) => *tensor,
     };
     unary_op(tensor, erf_f32, erf_f64)
 }

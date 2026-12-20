@@ -2,11 +2,10 @@
 
 use alloc::vec;
 use burn_backend::Element;
-use burn_std::Bytes;
 use bytemuck::Pod;
-use num_traits::{Bounded, Num};
+use num_traits::{Bounded, Num, One, WrappingAdd, WrappingMul, Zero};
 
-use crate::{FlexTensor, Layout};
+use crate::{FlexBuf, FlexTensor, Layout};
 
 /// Cumulative sum along a dimension.
 ///
@@ -19,12 +18,29 @@ pub fn cumsum<E: Element + Pod + Default + Copy + Num>(
     cumulative_op(tensor, dim, E::zero(), |acc, val| acc + val)
 }
 
+/// Cumulative sum of integers along a dimension, wrapping on overflow (two's complement), as
+/// release builds and the CubeCL backends do.
+pub(crate) fn cumsum_int<E: Element + Pod + Default + Copy + WrappingAdd + Zero>(
+    tensor: FlexTensor,
+    dim: usize,
+) -> FlexTensor {
+    cumulative_op(tensor, dim, E::zero(), |acc, val| acc.wrapping_add(&val))
+}
+
 /// Cumulative product along a dimension.
 pub fn cumprod<E: Element + Pod + Default + Copy + Num>(
     tensor: FlexTensor,
     dim: usize,
 ) -> FlexTensor {
     cumulative_op(tensor, dim, E::one(), |acc, val| acc * val)
+}
+
+/// Cumulative product of integers along a dimension, wrapping on overflow (two's complement).
+pub(crate) fn cumprod_int<E: Element + Pod + Default + Copy + WrappingMul + One>(
+    tensor: FlexTensor,
+    dim: usize,
+) -> FlexTensor {
+    cumulative_op(tensor, dim, E::one(), |acc, val| acc.wrapping_mul(&val))
 }
 
 /// Generic cumulative operation along a dimension.
@@ -54,7 +70,7 @@ where
 
     let data: &[E] = tensor.storage();
     let total_size = shape.num_elements();
-    let mut result = vec![E::default(); total_size];
+    let mut result = FlexBuf::from_elem(E::default(), total_size);
 
     let dim_size = shape[dim];
     // Contiguous block size after the cumulative dimension
@@ -90,7 +106,7 @@ where
         }
     }
 
-    let bytes = Bytes::from_elems(result);
+    let bytes = FlexBuf::into_bytes(result);
     FlexTensor::new(bytes, Layout::contiguous(shape), E::dtype())
 }
 
@@ -119,7 +135,7 @@ where
 
     let data: &[E] = tensor.storage();
     let total_size = shape.num_elements();
-    let mut result = vec![E::default(); total_size];
+    let mut result = FlexBuf::from_elem(E::default(), total_size);
 
     let dim_size = shape[dim];
     let inner_size: usize = shape[dim + 1..].iter().product();
@@ -144,7 +160,7 @@ where
         }
     }
 
-    let bytes = Bytes::from_elems(result);
+    let bytes = FlexBuf::into_bytes(result);
     FlexTensor::new(bytes, Layout::contiguous(shape), E::dtype())
 }
 

@@ -21,10 +21,11 @@ default = []
 # ** Please make sure all dependencies support no_std **
 
 burn = { workspace = true, features = ["flex"] }
-burn-flex = { workspace = true }
+# `buffer-allocator`, `microgemm`: built for the embedded targets, so the features stay no_std.
+burn-flex = { workspace = true, features = ["buffer-allocator", "microgemm"] }
 
 burn-store = { workspace = true, features = ["safetensors"] }
 
 [dev-dependencies]
-# Training needs autodiff; only the host test build uses it.
-burn = { workspace = true, features = ["flex", "autodiff"] }
+# Only host tests need optimizer and autodiff support.
+burn = { workspace = true, features = ["flex", "optim"] }

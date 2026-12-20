@@ -1,11 +1,12 @@
 //! A tensor as cubek's tile-DSL routines read it: its values bound as they are, or, quantized,
-//! packed under its scales.
+//! under its scales.
 
 use super::CubeTensor;
 use burn_backend::DType;
 use burn_backend::cubecl::dtype_to_storage_type;
 use cubecl::tile::{Dimension, launch::Decline};
-use cubek::matmul::kernels::tensor::{PackedTensor, PlainTensor, StoredTensor};
+use cubek::matmul::kernels::tensor::{PlainTensor, StoredTensor};
+use cubek::std::Hardware;
 
 impl CubeTensor {
     /// This tensor bound as its values, at the element they are stored in.
@@ -15,30 +16,30 @@ impl CubeTensor {
     }
 
     /// This tensor, one matrix over `dimensions` in the order its shape states them, as it is
-    /// stored: plain, or, quantized, packed under its scales ([`PackedTensor::of_quantized`]).
+    /// stored: plain, or, quantized, under its scales ([`StoredTensor::of_quantized`]).
     ///
     /// # Errors
     ///
-    /// For a quantized tensor, what [`PackedTensor::of_quantized`] declines.
+    /// For a quantized tensor, what [`StoredTensor::of_quantized`] declines.
     pub fn stored(self, dimensions: [Dimension; 2]) -> Result<StoredTensor, Decline> {
         let DType::QFloat(scheme) = self.dtype else {
-            return Ok(StoredTensor::Plain(self.plain()));
+            return Ok(StoredTensor::plain(self.plain()));
         };
         let block_scales = self
             .scales()
             .expect("a quantized tensor holds its scales")
             .plain();
-        let global = self.global().map(CubeTensor::plain);
+        let coarser = self.coarser().map(CubeTensor::plain);
         let client = self.client.clone();
-        PackedTensor::of_quantized(
+        StoredTensor::of_quantized(
             &client,
+            &Hardware::from_client(&client),
             self.stored_binding(),
             scheme,
             block_scales,
-            global,
+            coarser,
             dimensions,
         )
-        .map(StoredTensor::Packed)
     }
 }
 
@@ -47,11 +48,13 @@ impl CubeTensor {
 mod tests {
     use burn_backend::{
         DType, TensorData,
+        cubecl::dtype_to_storage_type,
         ops::QTensorOps,
-        quantization::{QuantScheme, QuantValue, ScaleDtype},
+        quantization::{BlockScale, QuantScheme, QuantValue, ScaleDtype},
     };
+    use burn_std::FloatDType;
     use cubecl::quant::scheme::QuantStore;
-    use cubek::matmul::kernels::tensor::StoredTensor;
+    use cubek::matmul::kernels::tensor::{PlainTensor, StoredRead};
     use cubek::std::matmul_dimensions::{K, N};
 
     use crate::{
@@ -71,26 +74,37 @@ mod tests {
         let embedding: CubeTensor = from_data(TensorData::new(values, [n, k]), &device);
         let scheme = QuantScheme::default()
             .with_value(QuantValue::E2M1)
-            .per_block([16], ScaleDtype::UE4M3)
-            .per_tensor(ScaleDtype::F32)
+            .with_levels([
+                BlockScale::per_block([16], ScaleDtype::UE4M3),
+                BlockScale::per_tensor(ScaleDtype::F32),
+            ])
             .with_store(QuantStore::PackedU32(0));
         let head = swap_dims(CubeBackend::quantize_dynamic(embedding, &scheme), 0, 1);
 
         let stored = head.stored([K, N]);
         assert!(
-            matches!(stored, Ok(StoredTensor::Packed(_))),
+            matches!(
+                stored.as_ref().map(|stored| stored.read()),
+                Ok(StoredRead::Blocks(_))
+            ),
             "a transposed packed matrix is read packed, got {stored:?}"
         );
     }
 
+    // A runtime may offer bf16 matrix instructions without bf16 arithmetic and storage.
+    fn activation_dtype(device: &CubeDevice) -> FloatDType {
+        let client = device.client();
+        [FloatDType::BF16, FloatDType::F16]
+            .into_iter()
+            .find(|&dtype| PlainTensor::elem_runs_on(&client, dtype_to_storage_type(dtype.into())))
+            .unwrap_or(FloatDType::F32)
+    }
+
     /// An NVFP4 projection laid in tile order is read packed as it is stored, and multiplies as
-    /// the same weight in rows does. Runs where the device stores a tile for the weight against
-    /// a bf16 activation.
+    /// the same weight in rows does. Runs where the device stores a tile for the weight.
     #[test]
     fn a_packed_matrix_in_tile_order_is_read_as_stored() {
         use burn_backend::{TensorPrimitive, ops::FloatTensorOps};
-        use burn_std::FloatDType;
-        use cubecl::ir::{ElemType, FloatKind};
         use cubek::matmul::tiled::storage::{StoredValues, stored_tile};
         use cubek::microkernel::matmul::MatmulOperand;
         use cubek::std::Hardware;
@@ -101,8 +115,10 @@ mod tests {
         let values: Vec<f32> = (0..n * k).map(|i| (i % 29) as f32 / 29. - 0.5).collect();
         let scheme = QuantScheme::default()
             .with_value(QuantValue::E2M1)
-            .per_block([16], ScaleDtype::UE4M3)
-            .per_tensor(ScaleDtype::F32)
+            .with_levels([
+                BlockScale::per_block([16], ScaleDtype::UE4M3),
+                BlockScale::per_tensor(ScaleDtype::F32),
+            ])
             .with_store(QuantStore::PackedU32(0));
         // As a checkpoint holds a projection, `[n, k]` packed along `k`, served as `[k, n]`.
         let weight = from_data(TensorData::new(values, [n, k]), &device);
@@ -111,7 +127,8 @@ mod tests {
         let DType::QFloat(served) = rows.dtype else {
             unreachable!("a quantized weight")
         };
-        let activation = ElemType::Float(FloatKind::BF16);
+        let dtype = activation_dtype(&device);
+        let activation = dtype_to_storage_type(dtype.into());
         let Some(tile) = stored_tile(
             &hw,
             MatmulOperand::Rhs,
@@ -127,19 +144,21 @@ mod tests {
 
         let stored = tiled.clone().stored([K, N]);
         assert!(
-            matches!(stored, Ok(StoredTensor::Packed(_))),
+            matches!(
+                stored.as_ref().map(|stored| stored.read()),
+                Ok(StoredRead::Blocks(_))
+            ),
             "a packed matrix in tile order is read packed, got {stored:?}"
         );
 
         let input: Vec<f32> = (0..m * k).map(|i| (i % 13) as f32 / 13. - 0.5).collect();
-        let input = CubeBackend::float_cast(
-            from_data(TensorData::new(input, [m, k]), &device),
-            FloatDType::BF16,
-        );
+        let input =
+            CubeBackend::float_cast(from_data(TensorData::new(input, [m, k]), &device), dtype);
         let product = |weight: CubeTensor| {
             let out = CubeBackend::q_matmul(
                 TensorPrimitive::Float(input.clone()),
                 TensorPrimitive::QFloat(weight),
+                dtype.into(),
             );
             let TensorPrimitive::Float(out) = out else {
                 unreachable!("a product against a float input is float")
@@ -154,12 +173,103 @@ mod tests {
         );
     }
 
+    /// A packed key describes the problem its tensors state, so a packed candidate is placed by
+    /// the launch it would run: the same NVFP4 weight in rows and in tile order, its strips
+    /// staggered, against a supported float activation.
+    #[test]
+    fn a_packed_key_states_the_problem_its_tensors_do() {
+        use burn_backend::ops::FloatTensorOps;
+        use cubek::matmul::kernels::{
+            MatmulKey, MatmulReading, MatmulTensors, OperandLayout, OperandMetadata,
+        };
+        use cubek::matmul::tiled::storage::{StoredValues, stored_tile};
+        use cubek::microkernel::matmul::{MatmulDestination, MatmulOperand};
+        use cubek::std::Hardware;
+        use cubek::std::matmul_dimensions::M;
+
+        let device = CubeDevice::default();
+        // A power of two of rows, which a key keys as they are.
+        let (m, n, k) = (32, 64, 256);
+        let values: Vec<f32> = (0..n * k).map(|i| (i % 29) as f32 / 29. - 0.5).collect();
+        let scheme = QuantScheme::default()
+            .with_value(QuantValue::E2M1)
+            .with_levels([
+                BlockScale::per_block([16], ScaleDtype::UE4M3),
+                BlockScale::per_tensor(ScaleDtype::F32),
+            ])
+            .with_store(QuantStore::PackedU32(0));
+        let weight = from_data(TensorData::new(values, [n, k]), &device);
+        let rows = swap_dims(CubeBackend::quantize_dynamic(weight, &scheme), 0, 1);
+        let hw = Hardware::from_client(&rows.client);
+        let DType::QFloat(served) = rows.dtype else {
+            unreachable!("a quantized weight")
+        };
+        let dtype = activation_dtype(&device);
+        let activation = dtype_to_storage_type(dtype.into());
+        let input: Vec<f32> = (0..m * k).map(|i| (i % 13) as f32 / 13. - 0.5).collect();
+        let input =
+            CubeBackend::float_cast(from_data(TensorData::new(input, [m, k]), &device), dtype);
+        let mut weights = vec![rows.clone()];
+        let tile = stored_tile(
+            &hw,
+            MatmulOperand::Rhs,
+            StoredValues::Packed(served),
+            activation,
+        );
+        // The device's own tile where it stores one, and one whole words of block scales deep,
+        // whose strips the writer staggers: the order's tile, words and strips all reach the key.
+        if let Some(tile) = tile {
+            let [tile_k, tile_n] = MatmulOperand::Rhs
+                .dimensions()
+                .map(|dimension| tile.extent(dimension));
+            weights.push(tile_order::laid(rows.clone(), (tile_k, tile_n)));
+        }
+        weights.push(tile_order::laid(rows, (64, 8)));
+
+        for weight in weights {
+            let lhs = input.clone().stored([M, K]).expect("a float activation");
+            let rhs = weight
+                .clone()
+                .stored([K, N])
+                .expect("the weight is read packed");
+            let key = MatmulKey::from_metadata(
+                activation,
+                OperandMetadata {
+                    meta: &input.meta,
+                    kind: lhs.kind(),
+                    elem: lhs.logical_elem(),
+                    start_bytes: lhs.values().start_bytes(),
+                },
+                OperandMetadata {
+                    meta: &weight.meta,
+                    kind: rhs.kind(),
+                    elem: rhs.logical_elem(),
+                    start_bytes: rhs.values().start_bytes(),
+                },
+                OperandLayout::Along(N),
+                None,
+                0,
+                MatmulDestination::Buffer,
+                MatmulReading::AsStored,
+                false,
+                None,
+            );
+            let stated = MatmulTensors::written_in(&input.client, lhs, rhs, activation)
+                .expect("a product of a float and a packed input")
+                .problem();
+            assert_eq!(key.to_problem(&hw), Some(stated), "{key:?}");
+        }
+    }
+
     /// The tile-order writer a load runs for a kernel that reads tile order, as a test lays a
     /// weight out: Burn writes no tile order of its own.
     mod tile_order {
         use burn_backend::cubecl::dtype_to_storage_type;
         use burn_backend::{DType, quantization::QParamTensor};
-        use burn_std::{Metadata, Shape, quantization::QParams};
+        use burn_std::{
+            Metadata, Shape,
+            quantization::{QParams, inner_level},
+        };
         use cubecl::server::Handle;
         use cubecl::tile::kind::Field;
         use cubek::matmul::tiled::storage;
@@ -230,7 +340,6 @@ mod tests {
             let (scales, scales_metadata, scales_bytes) = match order.scales_storage(N, rows_a_read)
             {
                 Some(storage) => {
-                    let block_scale = scheme.block_scale().expect("tile order keeps block scales");
                     let tiled = relayout(
                         CubeTensor::new(
                             client.clone(),
@@ -240,7 +349,7 @@ mod tests {
                             DType::U32,
                         ),
                         &tile_order::scales_dimensions(N),
-                        Field::of_scale(block_scale.dtype),
+                        Field::of_scale(inner_level(&scheme).dtype),
                         storage,
                     );
                     let bytes =
@@ -257,7 +366,7 @@ mod tests {
                     blocks * n,
                 ),
             };
-            let global = weight.global();
+            let global = weight.coarser();
 
             let align = |bytes: usize| {
                 bytes.next_multiple_of(client.properties().memory.alignment as usize)
@@ -307,7 +416,7 @@ mod tests {
                     metadata: scales_metadata,
                     dtype: DType::U8,
                 },
-                global: global.map(|_| QParamTensor {
+                coarser: global.map(|_| QParamTensor {
                     offset_start: global_at,
                     offset_end: 0,
                     metadata: Metadata::new(Shape::new([1]), vec![1]),

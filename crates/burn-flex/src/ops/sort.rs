@@ -4,14 +4,14 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use burn_backend::{DType, Element};
-use burn_std::{Bytes, Shape, bf16, f16};
+use burn_backend::{DType, Element, IntDType, ops::IntTensorOps};
+use burn_std::{Shape, bf16, f16};
 use bytemuck::Pod;
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 
-use crate::{FlexTensor, Layout};
+use crate::{Flex, FlexBuf, FlexTensor, Layout};
 
 use super::INDEX_DTYPE;
 #[cfg(feature = "rayon")]
@@ -60,8 +60,9 @@ pub fn sort_with_indices(
     tensor: FlexTensor,
     dim: usize,
     descending: bool,
+    indices_dtype: IntDType,
 ) -> (FlexTensor, FlexTensor) {
-    match tensor.dtype() {
+    let (values, indices) = match tensor.dtype() {
         DType::F32 => sort_with_indices_typed::<f32>(tensor, dim, descending, f32::total_cmp),
         DType::F64 => sort_with_indices_typed::<f64>(tensor, dim, descending, f64::total_cmp),
         DType::F16 => sort_with_indices_half(tensor, dim, descending, f16::to_f32, f16::from_f32),
@@ -77,12 +78,18 @@ pub fn sort_with_indices(
         DType::U16 => sort_with_indices_typed::<u16>(tensor, dim, descending, Ord::cmp),
         DType::U8 => sort_with_indices_typed::<u8>(tensor, dim, descending, Ord::cmp),
         dt => panic!("sort_with_indices: unsupported dtype {:?}", dt),
-    }
+    };
+    (values, Flex::int_cast(indices, indices_dtype))
 }
 
 /// Argsort along a dimension, returning indices that would sort the tensor.
-pub fn argsort(tensor: FlexTensor, dim: usize, descending: bool) -> FlexTensor {
-    match tensor.dtype() {
+pub fn argsort(
+    tensor: FlexTensor,
+    dim: usize,
+    descending: bool,
+    indices_dtype: IntDType,
+) -> FlexTensor {
+    let indices = match tensor.dtype() {
         DType::F32 => argsort_typed::<f32>(tensor, dim, descending, f32::total_cmp),
         DType::F64 => argsort_typed::<f64>(tensor, dim, descending, f64::total_cmp),
         DType::F16 => argsort_half(tensor, dim, descending, f16::to_f32),
@@ -96,7 +103,8 @@ pub fn argsort(tensor: FlexTensor, dim: usize, descending: bool) -> FlexTensor {
         DType::U16 => argsort_typed::<u16>(tensor, dim, descending, Ord::cmp),
         DType::U8 => argsort_typed::<u8>(tensor, dim, descending, Ord::cmp),
         dt => panic!("argsort: unsupported dtype {:?}", dt),
-    }
+    };
+    Flex::int_cast(indices, indices_dtype)
 }
 
 // ---------------------------------------------------------------------------
@@ -116,7 +124,7 @@ fn sort_typed<E: Element + Pod + Copy + Send>(
         return tensor;
     }
 
-    let mut data: Vec<E> = tensor.storage::<E>().to_vec();
+    let mut data: FlexBuf<E> = FlexBuf::from_slice(tensor.storage::<E>());
 
     if shape.num_dims() == 1 {
         if descending {
@@ -128,7 +136,7 @@ fn sort_typed<E: Element + Pod + Copy + Send>(
         sort_along_dim(&mut data, &shape, dim, descending, cmp);
     }
 
-    FlexTensor::new(Bytes::from_elems(data), Layout::contiguous(shape), dtype)
+    FlexTensor::new(FlexBuf::into_bytes(data), Layout::contiguous(shape), dtype)
 }
 
 fn sort_with_indices_typed<E: Element + Pod + Copy + Send>(
@@ -142,13 +150,13 @@ fn sort_with_indices_typed<E: Element + Pod + Copy + Send>(
     let dtype = tensor.dtype();
     let n = shape.num_elements();
     if validate_sort_args(&shape, dim) {
-        let idx = make_index_tensor(Vec::new(), shape.clone());
+        let idx = make_index_tensor(FlexBuf::with_capacity(0), shape.clone());
         return (tensor, idx);
     }
 
     let src: &[E] = tensor.storage();
-    let mut values: Vec<E> = src.to_vec();
-    let mut indices: Vec<isize> = vec![0; n];
+    let mut values: FlexBuf<E> = FlexBuf::from_slice(src);
+    let mut indices: FlexBuf<isize> = FlexBuf::from_elem(0, n);
 
     if shape.num_dims() == 1 {
         sort_1d_with_indices(&mut values, &mut indices, descending, cmp);
@@ -157,7 +165,11 @@ fn sort_with_indices_typed<E: Element + Pod + Copy + Send>(
     }
 
     let idx_tensor = make_index_tensor(indices, shape.clone());
-    let val_tensor = FlexTensor::new(Bytes::from_elems(values), Layout::contiguous(shape), dtype);
+    let val_tensor = FlexTensor::new(
+        FlexBuf::into_bytes(values),
+        Layout::contiguous(shape),
+        dtype,
+    );
     (val_tensor, idx_tensor)
 }
 
@@ -172,11 +184,11 @@ fn argsort_typed<E: Element + Pod + Copy + Sync>(
     let shape = tensor.layout().shape().clone();
     let n = shape.num_elements();
     if validate_sort_args(&shape, dim) {
-        return make_index_tensor(Vec::new(), shape);
+        return make_index_tensor(FlexBuf::with_capacity(0), shape);
     }
 
     let src: &[E] = tensor.storage();
-    let mut indices: Vec<isize> = vec![0; n];
+    let mut indices: FlexBuf<isize> = FlexBuf::from_elem(0, n);
 
     if shape.num_dims() == 1 {
         let mut idx_vec: Vec<usize> = (0..n).collect();
@@ -459,8 +471,15 @@ fn sort_half<H: Element + Pod + Copy>(
         sort_along_dim(&mut f32_data, &shape, dim, descending, f32::total_cmp);
     }
 
-    let result: Vec<H> = f32_data.iter().map(|&v| from_f32(v)).collect();
-    FlexTensor::new(Bytes::from_elems(result), Layout::contiguous(shape), dtype)
+    let result: FlexBuf<H> = f32_data
+        .iter()
+        .map(|&v| from_f32(v))
+        .collect::<FlexBuf<_>>();
+    FlexTensor::new(
+        FlexBuf::into_bytes(result),
+        Layout::contiguous(shape),
+        dtype,
+    )
 }
 
 fn sort_with_indices_half<H: Element + Pod + Copy>(
@@ -475,12 +494,12 @@ fn sort_with_indices_half<H: Element + Pod + Copy>(
     let dtype = tensor.dtype();
     let n = shape.num_elements();
     if validate_sort_args(&shape, dim) {
-        let idx = make_index_tensor(Vec::new(), shape.clone());
+        let idx = make_index_tensor(FlexBuf::with_capacity(0), shape.clone());
         return (tensor, idx);
     }
     let src: &[H] = tensor.storage();
     let mut f32_data: Vec<f32> = src.iter().map(|&v| to_f32(v)).collect();
-    let mut indices: Vec<isize> = vec![0; n];
+    let mut indices: FlexBuf<isize> = FlexBuf::from_elem(0, n);
 
     if shape.num_dims() == 1 {
         sort_1d_with_indices(&mut f32_data, &mut indices, descending, f32::total_cmp);
@@ -495,9 +514,12 @@ fn sort_with_indices_half<H: Element + Pod + Copy>(
         );
     }
 
-    let result: Vec<H> = f32_data.iter().map(|&v| from_f32(v)).collect();
+    let result: FlexBuf<H> = f32_data
+        .iter()
+        .map(|&v| from_f32(v))
+        .collect::<FlexBuf<_>>();
     let val_tensor = FlexTensor::new(
-        Bytes::from_elems(result),
+        FlexBuf::into_bytes(result),
         Layout::contiguous(shape.clone()),
         dtype,
     );
@@ -515,11 +537,11 @@ fn argsort_half<H: Element + Pod + Copy>(
     let shape = tensor.layout().shape().clone();
     let n = shape.num_elements();
     if validate_sort_args(&shape, dim) {
-        return make_index_tensor(Vec::new(), shape);
+        return make_index_tensor(FlexBuf::with_capacity(0), shape);
     }
     let src: &[H] = tensor.storage();
     let f32_data: Vec<f32> = src.iter().map(|&v| to_f32(v)).collect();
-    let mut indices: Vec<isize> = vec![0; n];
+    let mut indices: FlexBuf<isize> = FlexBuf::from_elem(0, n);
 
     if shape.num_dims() == 1 {
         let mut idx_vec: Vec<usize> = (0..n).collect();
@@ -557,8 +579,8 @@ fn slice_base_offset(slice_idx: usize, shape: &Shape, strides: &[usize], dim: us
     crate::layout::slice_base_offset(slice_idx, shape, strides, dim)
 }
 
-fn make_index_tensor(indices: Vec<isize>, shape: Shape) -> FlexTensor {
-    let bytes = Bytes::from_elems(indices);
+fn make_index_tensor(indices: FlexBuf<isize>, shape: Shape) -> FlexTensor {
+    let bytes = FlexBuf::into_bytes(indices);
     FlexTensor::new(bytes, Layout::contiguous(shape), INDEX_DTYPE)
 }
 

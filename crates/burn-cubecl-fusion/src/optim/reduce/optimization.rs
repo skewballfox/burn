@@ -1,5 +1,6 @@
 #[cfg(feature = "autotune")]
 use super::tune::fused_reduce_autotune;
+use crate::elector::elected_reduce;
 #[cfg(feature = "autotune")]
 use crate::tune::TunedTrace;
 use crate::{
@@ -16,16 +17,20 @@ use crate::{
     },
     optim::{FusedOperation, elemwise::ElemwiseRunner},
 };
-use burn_backend::cubecl::dtype_to_storage_type;
+use burn_backend::DType;
+use burn_backend::cubecl::{dtype_to_elem_type, dtype_to_storage_type};
 use burn_fusion::stream::Context;
 use burn_ir::ReduceDimOpIr;
 use cubecl::{
     client::Client,
     prelude::TensorBinding,
+    std::tensor::TensorHandle,
     tile::{Geometry, launch::Decline},
 };
 use cubek::microkernel::reduce::ReduceOperation;
-use cubek::reduce::kernels::{ReduceCandidate, ReduceElements, ReduceKey, ReduceTensors};
+use cubek::reduce::{
+    ReduceElements, ReduceError, ReduceKey, ReduceOutputMode, ReduceTensors, ReduceWorkspace,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -82,7 +87,7 @@ impl ReduceOptimizationInfo {
 pub enum ReduceSettings {
     Always,
     /// We only activate fuse-on-write when the reduction isn't on the last dimension, otherwise
-    /// vectorization is impossible. Only [VectorizationMode::Perpendicular](cubek::reduce::VectorizationMode::Perpendicular) supports vectorization.
+    /// vectorization is impossible. Only `VectorizationMode::Perpendicular` supports vectorization.
     ///
     /// We could still fuse some output operations, but it would probably lead to worse performance.
     OnlyParallel,
@@ -161,7 +166,7 @@ pub struct FusedReduce {
     pub(crate) inst: ReduceInstruction,
 }
 
-/// A fused reduce on the routine cubek's reduce autotune elected for the unfused reduce: its input
+/// A fused reduce on the routine the backend's reduce autotune elected for the unfused reduce: its input
 /// read through the trace's read block, its output written to `out`.
 #[derive(new)]
 pub struct FusedReduceLaunch<'a> {
@@ -177,6 +182,8 @@ pub enum FusedReduceError {
     NoRoutineElected,
     /// The elected routine declined the reduce, as its read block states it.
     Routine(Decline),
+    /// cubek refused the reduce's operands as its read block states them.
+    Operands(ReduceError),
 }
 
 impl ReduceOptimizationTuneArg {
@@ -184,10 +191,19 @@ impl ReduceOptimizationTuneArg {
     pub fn run(self, context: &mut Context<CubeFusionHandle>) {
         // An empty input leaves the fused launch either an axis it rejects or nothing to launch
         // over.
-        let input = context.tensors.get(&self.info.reduce.op.input.id).unwrap();
+        let reduce = &self.info.reduce;
+        let input = context.tensors.get(&reduce.op.input.id).unwrap();
         if input.shape.num_elements() == 0 {
             self.execute_fallback(context);
             return;
+        }
+        if reduce_operation(reduce.inst).carrier().carries_indices() {
+            let axis_len = input.shape[reduce.axis];
+            assert!(
+                u32::try_from(axis_len).is_ok(),
+                "CubeK indexed reductions support axis lengths up to {}, got {axis_len}",
+                u32::MAX
+            );
         }
 
         #[cfg(feature = "autotune")]
@@ -378,21 +394,40 @@ impl TraceRunner for FusedReduceLaunch<'_> {
         configs: &'a [FuseBlockConfig],
     ) -> Result<(), FusedReduceError> {
         let config_read = &configs[0];
+        let geometry = block_geometry(&inputs, &outputs, config_read);
+        let operation = reduce_operation(self.reduce.inst);
+        let elements = ReduceElements {
+            input: dtype_to_storage_type(self.reduce.op.input.dtype),
+            accumulator: self.reduce.acc.into_elem(),
+            out: dtype_to_storage_type(self.reduce.op.out.dtype),
+        };
+        let shape = geometry.shape().to_vec();
         let tensors = ReduceTensors::unbound(
             client,
-            block_geometry(&inputs, &outputs, config_read),
+            geometry,
             config_read.width,
             self.out.clone(),
             self.reduce.axis,
-            reduce_operation(self.reduce.inst),
-            ReduceElements {
-                input: dtype_to_storage_type(self.reduce.op.input.dtype),
-                accumulator: self.reduce.acc.into_elem(),
-                out: dtype_to_storage_type(self.reduce.op.out.dtype),
-            },
-        );
-        let candidate = ReduceCandidate::fastest(client, self.device, &ReduceKey::from(&tensors))
-            .ok_or(FusedReduceError::NoRoutineElected)?;
+            operation,
+            elements,
+        )
+        .map_err(FusedReduceError::Operands)?;
+        let key = ReduceKey {
+            has_workspace: true,
+            ..ReduceKey::from(&tensors)
+        };
+        let candidate =
+            elected_reduce(client, self.device, &key).ok_or(FusedReduceError::NoRoutineElected)?;
+        let tensors = match candidate.takes_workspace() {
+            true => tensors.with_workspace(reduce_workspace(
+                client,
+                &shape,
+                self.reduce.axis,
+                operation,
+                elements,
+            )),
+            false => tensors,
+        };
         candidate
             .launch_unbound::<TraceReadTileOperand>(&tensors, |source| {
                 TraceReadArgLaunch::of(
@@ -404,6 +439,34 @@ impl TraceRunner for FusedReduceLaunch<'_> {
                 )
             })
             .map_err(FusedReduceError::Routine)
+    }
+}
+
+/// The scratch cubek's reductions that split a row across cubes take for reducing `axis` of an
+/// input of `shape` by `operation` in `elements`: cubek allocates none, so the fused launch does,
+/// sized for whichever kernel the autotune elected, its arrival counters zero.
+fn reduce_workspace(
+    client: &Client,
+    shape: &[usize],
+    axis: usize,
+    operation: ReduceOperation,
+    elements: ReduceElements,
+) -> ReduceWorkspace {
+    let bytes = ReduceWorkspace::bytes_for(
+        client,
+        shape,
+        axis,
+        operation,
+        elements,
+        ReduceOutputMode::Single,
+    );
+    // A runtime may refuse an empty allocation: every buffer holds at least one counter.
+    let at_least_one = |bytes: u64| (bytes as usize).max(size_of::<u32>());
+    let counters = at_least_one(bytes.arrivals_bytes) / size_of::<u32>();
+    ReduceWorkspace {
+        partials: client.empty(at_least_one(bytes.partials_bytes)),
+        partial_indices: client.empty(at_least_one(bytes.partial_indices_bytes)),
+        arrivals: TensorHandle::zeros(client, [counters], dtype_to_elem_type(DType::U32)).handle,
     }
 }
 
