@@ -6,15 +6,14 @@
 //! incidentally gives f32 a small accuracy bump at the cost of extra casts.
 
 use alloc::vec;
-use alloc::vec::Vec;
 use burn_backend::element::cast::ToElement;
 use burn_backend::ops::{GridSampleMode, GridSampleOptions, GridSamplePaddingMode};
 use burn_backend::{DType, Element};
-use burn_std::{Bytes, Shape, bf16, f16};
+use burn_std::{Shape, bf16, f16};
 
 use num_traits::{Float, NumCast};
 
-use crate::{FlexTensor, Layout};
+use crate::{FlexBuf, FlexTensor, Layout};
 
 /// Grid sample 2D (bilinear and nearest-neighbor interpolation).
 ///
@@ -69,7 +68,7 @@ where
 
     let out_shape = Shape::from(vec![batch_size, channels, h_out, w_out]);
     let out_len = batch_size * channels * h_out * w_out;
-    let mut output: Vec<T> = vec![T::zero(); out_len];
+    let mut output: FlexBuf<T> = FlexBuf::from_elem(T::zero(), out_len);
 
     let align = options.align_corners;
     let pad_mode = options.padding_mode;
@@ -176,7 +175,7 @@ where
         }
     }
 
-    let bytes = Bytes::from_elems(output);
+    let bytes = FlexBuf::into_bytes(output);
     FlexTensor::new(bytes, Layout::contiguous(out_shape), T::dtype())
 }
 
@@ -230,7 +229,7 @@ fn reflect_coordinate(coord: f64, size: usize, align_corners: bool) -> f64 {
     let period = 2.0 * span;
     let x = (coord - min_val).abs();
     let x_mod = x - (x / period).floor() * period;
-    span - (x_mod - span).abs() + min_val
+    x_mod.min(period - x_mod) + min_val
 }
 
 // Correctness of grid_sample_2d (nearest/bilinear, zeros/border/reflection
